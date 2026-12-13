@@ -46,7 +46,7 @@ hermes plugins validate "$HERMES_HOME/plugins/route-guard"
 hermes plugins doctor route-guard
 ```
 
-Expected result: the manifest parses, the plugin loads, security validation passes, and four hooks are registered.
+Expected result: the manifest parses, the plugin loads, security validation passes, and five hooks are registered.
 
 ## Repair an existing session
 
