@@ -1,5 +1,5 @@
 name: route-guard
-version: 0.2.0
+version: 0.3.0
 description: "Restores the configured primary route after fallback turns and survives Hermes updates."
 author: "We3q"
 kind: standalone
@@ -7,4 +7,5 @@ provides_hooks:
   - on_session_open
   - on_session_end
   - on_session_finalize
+  - on_session_reset
   - transform_api_error_classification

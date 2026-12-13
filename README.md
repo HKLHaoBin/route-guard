@@ -5,7 +5,9 @@ A user plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent) t
 ## What it does
 
 - Repairs fallback routes at `on_session_open`, before the next turn is claimed.
-- Performs a best-effort repair at `on_session_end` and `on_session_finalize`.
+- Performs a best-effort repair at `on_session_end`, `on_session_finalize`, and `on_session_reset`.
+- Schedules four short, daemon-only read/repair retries after turn/session hooks. This covers the race where Hermes' gateway writes `gateway_runtime` after the ordinary hook returns.
+- Each retry re-reads the live compression tip, repairs only a fallback-shaped route, and verifies the effective row; it never sends a provider request.
 - Writes the current compression/live tip through Hermes' public persistence APIs.
 - Updates the effective session model and nested `gateway_runtime` route.
 - Verifies the write with a read-back check.
@@ -15,7 +17,7 @@ A user plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent) t
 
 ## Important limitation
 
-Hermes may perform a final gateway route synchronization after `on_session_end`. The plugin API does not currently expose a synchronous hook guaranteed to run after every such write. Therefore `on_session_end` is best-effort; `on_session_open` is the authoritative repair before the next turn, and the CLI sweep repairs an already-open session without waiting for another attach.
+Hermes may perform a final gateway route synchronization after `on_session_end`. The plugin now schedules a bounded retry window (0.10s, 0.45s, 1.25s, and 3.0s) that re-reads and repairs the live tip after that likely write, and also repairs close/reset paths. The public plugin API still does not expose a synchronous post-persistence callback, so this is a race-resistant, fail-open repair rather than a core-level ordering guarantee. `on_session_open` and the CLI sweep remain authoritative safety nets.
 
 This plugin does not modify Hermes core, monkey-patch private internals, initiate provider requests, or edit SQLite directly.
 

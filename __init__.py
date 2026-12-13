@@ -66,6 +66,11 @@ DEFAULTS: dict[str, Any] = {
 _state_lock = threading.Lock()
 _recent: dict[str, float] = {}
 _logged: dict[str, float] = {}
+# Core gateway route synchronization happens after the ordinary turn hook.  Keep a
+# short, daemon-only retry window so the plugin can repair the route after that
+# write without modifying Hermes internals or issuing a provider request.
+_REPAIR_DELAYS_S = (0.10, 0.45, 1.25, 3.0)
+_pending_repairs: dict[tuple[str, str], list[threading.Timer]] = {}
 
 
 
@@ -100,7 +105,56 @@ def _log_once(message: str, key: str) -> None:
     logger.info("route-guard: %s", message)
 
 
-# ------------------------------------------------------------------------------ configured route
+def _schedule_post_turn_repairs(ctx: Any, session_id: str) -> None:
+    """Retry repair after core's asynchronous post-turn route sync.
+
+    Hooks are fail-open and do not block the turn.  Each timer reopens the
+    profile-local store, re-evaluates the current row, and only repairs a route
+    that is still a fallback route (or carries the fallback marker).  The
+    generation is cancelled/replaced on a later schedule so a stale callback
+    cannot keep writing after a newer turn or profile teardown.
+    """
+    if not session_id or not _setting(ctx, "pin_session_route", True):
+        return
+    try:
+        from hermes_constants import get_hermes_home
+        home = str(get_hermes_home())
+    except Exception:
+        return
+    repair_key = (home, session_id)
+    with _state_lock:
+        for timer in _pending_repairs.pop(repair_key, []):
+            timer.cancel()
+        timers: list[threading.Timer] = []
+        for delay in _REPAIR_DELAYS_S:
+            timer = threading.Timer(
+                delay,
+                _run_scheduled_repair,
+                args=(ctx, session_id, home),
+            )
+            timer.daemon = True
+            timers.append(timer)
+        _pending_repairs[repair_key] = timers
+    for timer in timers:
+        timer.start()
+
+
+def _run_scheduled_repair(ctx: Any, session_id: str, home: str) -> None:
+    """One bounded, idempotent post-turn repair attempt."""
+    token = None
+    try:
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        token = set_hermes_home_override(home)
+        _pin_session(ctx, session_id, "post_turn_retry", include_context_route=True)
+    except Exception:
+        logger.debug("route-guard: scheduled repair failed", exc_info=True)
+    finally:
+        if token is not None:
+            try:
+                from hermes_constants import reset_hermes_home_override
+                reset_hermes_home_override(token)
+            except Exception:
+                logger.debug("route-guard: scheduled repair scope cleanup failed", exc_info=True)
 
 
 def _load_config() -> Optional[Mapping[str, Any]]:
@@ -454,6 +508,7 @@ def on_session_end(ctx: Any, **payload: Any) -> None:
             str(payload.get("platform") or "") or "session_end",
             include_context_route=False,
         )
+        _schedule_post_turn_repairs(ctx, str(payload.get("session_id") or ""))
     except Exception:
         logger.debug("route-guard: session-end guard failed", exc_info=True)
 
@@ -467,6 +522,7 @@ def on_session_finalize(ctx: Any, **payload: Any) -> None:
             "session_finalize",
             include_context_route=False,
         )
+        _schedule_post_turn_repairs(ctx, str(payload.get("session_id") or ""))
     except Exception:
         logger.debug("route-guard: session-finalize guard failed", exc_info=True)
 
@@ -626,6 +682,7 @@ def register(ctx: Any) -> None:
     ctx.register_hook("on_session_open", lambda **payload: on_session_open(ctx, **payload))
     ctx.register_hook("on_session_end", lambda **payload: on_session_end(ctx, **payload))
     ctx.register_hook("on_session_finalize", lambda **payload: on_session_finalize(ctx, **payload))
+    ctx.register_hook("on_session_reset", lambda **payload: on_session_finalize(ctx, **payload))
     ctx.register_hook(
         "transform_api_error_classification",
         lambda **payload: classify_api_error(ctx, **payload),
